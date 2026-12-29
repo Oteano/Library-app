@@ -17,7 +17,7 @@
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Literata,Georgia,serif}
 header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px 16px}
 h1{font-size:1.5rem;margin:0 auto 0 0}
-button,input,.btn{font:inherit;color:inherit;background:var(--page);border:1px solid var(--wood);border-radius:4px;padding:6px 12px}
+button,input,select,.btn{font:inherit;color:inherit;background:var(--page);border:1px solid var(--wood);border-radius:4px;padding:6px 12px}
 button,.btn{cursor:pointer}
 [hidden]{display:none!important}
 #setup{max-width:420px;margin:auto;padding:16px;display:grid;gap:10px}
@@ -49,6 +49,16 @@ footer{padding:2px;font-size:.8rem}
 .book{height:auto;aspect-ratio:2/3;background:var(--page);color:var(--ink);border:1px solid var(--wood)}
 .book img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .book.read::after{z-index:1}
+#reader header{flex-wrap:wrap}
+@media(max-width:600px){#title{display:none}}
+.pdfpage{position:relative;margin:auto}
+.textLayer{position:absolute;inset:0;overflow:hidden;line-height:1;pointer-events:none;user-select:none}
+.textLayer span,.textLayer br{color:transparent;position:absolute;white-space:pre;transform-origin:0 0}
+.glow{position:absolute;background:#ffd40066;pointer-events:none}
+.text mark{background:#ffd40066;color:inherit}
+#reader.hl .textLayer{pointer-events:auto;user-select:text;cursor:text}
+#reader.hl #touch{display:none}
+#reader.hl #stage{touch-action:auto}
 </style>
 </head>
 <body>
@@ -67,6 +77,11 @@ footer{padding:2px;font-size:.8rem}
   <header>
     <h1>My Library</h1>
     <input id="search" type="search" placeholder="Search titles">
+    <select id="sort" aria-label="Sort books">
+      <option value="title">Title</option><option value="author">Author</option>
+      <option value="year">Year published</option><option value="added">Date added</option>
+      <option value="opened">Recently opened</option><option value="type">File type</option>
+    </select>
     <label class="btn">Add books<input id="upload" type="file" multiple accept=".pdf,.epub,.txt,.md,.cbz" hidden></label>
     <button id="covers">Get covers</button>
     <button id="saveall">Save all for offline</button>
@@ -79,8 +94,10 @@ footer{padding:2px;font-size:.8rem}
   <header>
     <button id="back">Library</button>
     <b id="title" style="margin-right:auto"></b>
-    <button id="add">Add bookmark</button>
-    <button id="show">Bookmarks</button>
+    <button id="add">Bookmark</button>
+    <button id="hl">Highlight</button>
+    <button id="keep" hidden>Save highlight</button>
+    <button id="show">Saved</button>
   </header>
   <div id="stage"></div>
   <aside id="marks" hidden></aside>
@@ -127,10 +144,11 @@ async function readData() {
   } catch (e) { if (e.status === 404) return { json: {} }; throw e; }
 }
 // Changes are stored on the device first, then sent to GitHub when possible
-function apply(json, { name, last, add, del }) {
+function apply(json, { name, last, add, del, opened }) {
   const d = json[name] ||= { marks: [] };
   d.marks ||= [];
   if (last !== undefined) d.last = last;
+  if (opened) d.opened = opened;
   if (add && !d.marks.some(m => m.id === add.id)) d.marks.push(add);
   if (del) d.marks = d.marks.filter(m => m.id !== del);
 }
@@ -233,11 +251,41 @@ async function load() {
     books = get('books', []); data = get('data', {});
     say('Offline. Showing what is on this device.');
   }
-  shelf(); loadCovers();
+  shelf(); loadCovers(); if ($('sort').value === 'added') loadDates();
 }
+// Author and year come from filenames like "Title -- Author -- 1974 -- ..."
+let added = get('added', {});
+function info(name) {
+  const [title, ...rest] = name.replace(/\.\w+$/, '').split(' -- ');
+  const author = rest[0] && !/^(19|20)\d\d/.test(rest[0]) ? rest[0] : '';
+  const year = +(rest.join(' -- ').match(/(?:^| -- )[^-]{0,20}?((?:1[5-9]|20)\d\d)(?= -- |$)/)?.[1] || 0);
+  return { title, author, year, type: name.split('.').pop().toLowerCase(), added: added[name] || 0, opened: data[name]?.opened || 0 };
+}
+function sorted(list) {
+  const by = $('sort').value, newest = ['year', 'added', 'opened'].includes(by);
+  return [...list].sort((a, z) => {
+    const x = info(a.name), y = info(z.name);
+    const first = newest ? y[by] - x[by] : !x[by] - !y[by] || x[by].localeCompare(y[by]);
+    return first || x.title.localeCompare(y.title);
+  });
+}
+// The date a book was added is that of its latest commit; looked up once per book
+async function loadDates() {
+  for (const b of books.filter(b => !added[b.name])) {
+    try {
+      const [c] = await gh('/commits?per_page=1&path=' + encodeURIComponent(b.path));
+      added[b.name] = Date.parse(c.commit.committer.date);
+    } catch { break; }
+  }
+  put('added', added);
+  if (!cur && $('sort').value === 'added') shelf();
+}
+$('sort').value = get('sort', 'title');
+$('sort').onchange = () => { put('sort', $('sort').value); shelf(); if ($('sort').value === 'added') loadDates(); };
+
 function shelf() {
   const q = $('search').value.toLowerCase();
-  $('shelf').replaceChildren(...books.filter(b => b.name.toLowerCase().includes(q)).map(b => {
+  $('shelf').replaceChildren(...sorted(books.filter(b => b.name.toLowerCase().includes(q))).map(b => {
     const el = document.createElement('button'), t = document.createElement('b'), k = document.createElement('small');
         el.className = 'book' + (data[b.name]?.last != null ? ' read' : '');
         t.textContent = b.name.replace(/\.\w+$/, '');
@@ -256,6 +304,7 @@ async function open(b) {
     const ext = b.name.split('.').pop().toLowerCase(), stage = $('stage');
     makeCover(b, buf.slice(0)).catch(() => {});
     $('reader').classList.add('full');
+    change(b.name, { opened: Date.now() });
     const last = data[b.name]?.last;
     cur = { name: b.name, at: last, label: '' };
     $('title').textContent = b.name.replace(/\.\w+$/, '').split(' -- ')[0];
@@ -264,16 +313,20 @@ async function open(b) {
     if (ext === 'pdf') {
       await pdfWorker();
       const doc = await pdfjsLib.getDocument({ data: buf, isEvalSupported: false }).promise;
-      let busy = false;
       paged(doc.numPages, last, async n => {
-        if (busy) return false; busy = true;
         const page = await doc.getPage(n), c = document.createElement('canvas');
         const base = page.getViewport({ scale: 1 });
         const scale = Math.min(stage.clientWidth / base.width, stage.clientHeight / base.height);
-        const vp = page.getViewport({ scale: scale * devicePixelRatio });
-        c.width = vp.width; c.height = vp.height; c.style.width = vp.width / devicePixelRatio + 'px';
+        const ratio = Math.min(devicePixelRatio, 1.5);
+        const vp = page.getViewport({ scale: scale * ratio });
+        c.width = vp.width; c.height = vp.height; c.style.width = vp.width / ratio + 'px';
         await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
-        stage.replaceChildren(c); busy = false;
+        const box = document.createElement('div'), layer = document.createElement('div');
+        box.className = 'pdfpage'; box.dataset.page = n; box.style.width = c.style.width;
+        layer.className = 'textLayer'; layer.style.setProperty('--scale-factor', scale);
+        box.append(c, layer);
+        await pdfjsLib.renderTextLayer({ textContentSource: await page.getTextContent(), container: layer, viewport: page.getViewport({ scale }) }).promise;
+        return box;
       });
     } else if (ext === 'cbz') {
       const zip = await JSZip.loadAsync(buf);
@@ -282,8 +335,8 @@ async function open(b) {
       paged(pages.length, last, async n => {
         const img = new Image();
         img.src = URL.createObjectURL(await zip.file(pages[n - 1]).async('blob'));
-        img.onload = () => URL.revokeObjectURL(img.src);
-        stage.replaceChildren(img);
+        await img.decode(); URL.revokeObjectURL(img.src);
+        return img;
       });
     } else if (ext === 'epub') {
       const box = document.createElement('div'); box.id = 'epub'; stage.append(box);
@@ -297,6 +350,7 @@ async function open(b) {
       cur.go = at => view.display(at);
       cur.step = d => d > 0 ? view.next() : view.prev();
       await view.display(last || undefined);
+      cur.view = view; cur.drawn = new Set(); paint();
     } else {
       const text = new TextDecoder().decode(buf);
       const el = document.createElement(ext === 'md' ? 'article' : 'pre'); el.className = 'text';
@@ -306,17 +360,31 @@ async function open(b) {
       cur.go = at => stage.scrollTop = at * max();
       cur.step = d => stage.scrollBy(0, d * stage.clientHeight * .9);
       stage.onscroll = () => { const f = stage.scrollTop / max(); moved(f, Math.round(f * 100) + '%'); };
-      cur.go(last || 0); stage.onscroll();
+      paint(); cur.go(last || 0); stage.onscroll();
     }
     say('Tap the middle of the page for the menu', 2000);
   } catch (e) { say('Could not open this book. ' + e.message, 8000); }
 }
-function paged(total, start, draw) {
+// Keeps the pages on either side ready so that turning is immediate
+function paged(total, start, make) {
   let n = Math.min(start || 1, total);
+  const ready = new Map(), book = cur;
+  const get = p => {
+    const k = `${p}:${$('stage').clientWidth}x${$('stage').clientHeight}`;
+    if (!ready.has(k)) {
+      ready.set(k, make(p).catch(e => { ready.delete(k); throw e; }));
+      if (ready.size > 5) ready.delete(ready.keys().next().value);
+    }
+    return ready.get(k);
+  };
   cur.go = async p => {
-    p = Math.max(1, Math.min(total, p));
-    if (await draw(p) === false) return;
-    n = p; $('stage').scrollTop = 0; moved(n, `Page ${n} of ${total}`);
+    n = p = Math.max(1, Math.min(total, p));
+    try {
+      const el = await get(p);
+      if (cur !== book || n !== p) return;
+      $('stage').replaceChildren(el); $('stage').scrollTop = 0; paint(); moved(p, `Page ${p} of ${total}`);
+      for (const near of [p + 1, p - 1]) if (near >= 1 && near <= total) await get(near);
+    } catch { if (cur === book) say('This page could not be shown.'); }
   };
   cur.step = d => cur.go(n + d);
   cur.fit = () => cur.go(n);
@@ -335,12 +403,12 @@ function marks() {
   const list = data[cur.name]?.marks || [];
   $('marks').replaceChildren(...list.map(m => {
     const row = document.createElement('div'), go = document.createElement('button'), del = document.createElement('button');
-    go.textContent = `${m.note} (${m.label})`; del.textContent = 'Delete';
+    go.textContent = m.hl ? `“${m.note.slice(0, 120)}” (${m.label})` : `${m.note} (${m.label})`; del.textContent = 'Delete';
     go.onclick = () => { cur.go(m.at); $('marks').hidden = true; };
-    del.onclick = () => { change(cur.name, { del: m.id }); marks(); };
+    del.onclick = () => { change(cur.name, { del: m.id }); marks(); paint(); };
     row.append(go, del); return row;
   }));
-  if (!list.length) $('marks').textContent = 'No bookmarks yet. Choose “Add bookmark” to save this spot.';
+  if (!list.length) $('marks').textContent = 'No bookmarks yet. Choose “Bookmark” or “Highlight” to save something.';
 }
 function keys(e) {
   if (!cur?.step) return;
@@ -348,11 +416,78 @@ function keys(e) {
   if (e.key === 'ArrowLeft') cur.step(-1);
 }
 
+// Show this book's saved highlights on whatever is on screen
+function paint() {
+  const list = (data[cur.name]?.marks || []).filter(m => m.hl), stage = $('stage');
+  if (cur.view) {
+    const want = new Set(list.map(m => m.at));
+    cur.drawn.forEach(c => { if (!want.has(c)) { cur.view.annotations.remove(c, 'highlight'); cur.drawn.delete(c); } });
+    want.forEach(c => { if (!cur.drawn.has(c)) { cur.view.annotations.highlight(c); cur.drawn.add(c); } });
+    return;
+  }
+  const page = stage.querySelector('.pdfpage'), text = stage.querySelector('.text');
+  if (page) {
+    page.querySelectorAll('.glow').forEach(e => e.remove());
+    list.filter(m => m.at === +page.dataset.page).forEach(m => m.hl.forEach(([x, y, w, h]) => {
+      const d = document.createElement('div'); d.className = 'glow';
+      Object.assign(d.style, { left: x + '%', top: y + '%', width: w + '%', height: h + '%' });
+      page.append(d);
+    }));
+  } else if (text) {
+    text.querySelectorAll('mark').forEach(e => e.replaceWith(...e.childNodes));
+    text.normalize();
+    list.forEach(({ hl: [from, to] }) => {
+      const walk = document.createTreeWalker(text, NodeFilter.SHOW_TEXT), parts = [];
+      let pos = 0, node;
+      while ((node = walk.nextNode())) {
+        const a = Math.max(0, from - pos), z = Math.min(node.length, to - pos);
+        if (a < z) parts.push([node, a, z]);
+        pos += node.length;
+      }
+      parts.forEach(([n, a, z]) => { const r = new Range(); r.setStart(n, a); r.setEnd(n, z); r.surroundContents(document.createElement('mark')); });
+    });
+  }
+}
+function highlightMode(on) {
+  $('reader').classList.toggle('hl', on); $('keep').hidden = !on;
+  $('hl').textContent = on ? 'Done' : 'Highlight';
+}
+$('hl').onclick = () => {
+  const on = !$('reader').classList.contains('hl');
+  const page = $('stage').querySelector('.pdfpage');
+  if (on && page && !page.querySelector('.textLayer').textContent.trim()) return say('This page is a scanned picture, so it has no text to select.', 5000);
+  highlightMode(on);
+  if (on) say('Select some text, then choose “Save highlight”');
+};
+// Keeps the selection alive while the button is pressed
+$('keep').onpointerdown = e => e.preventDefault();
+$('keep').onclick = () => {
+  const contents = cur.view?.getContents()[0];
+  const sel = (contents ? contents.window : window).getSelection();
+  const words = sel.toString().trim();
+  if (!words) return say('Select some text first');
+  const range = sel.getRangeAt(0), page = $('stage').querySelector('.pdfpage'), text = $('stage').querySelector('.text');
+  let at = cur.at, hl = true;
+  if (contents) at = contents.cfiFromRange(range);
+  else if (page) {
+    const box = page.getBoundingClientRect();
+    hl = [...range.getClientRects()].filter(r => r.width > 1 && r.width < box.width * .98)
+      .map(r => [(r.left - box.left) / box.width * 100, (r.top - box.top) / box.height * 100, r.width / box.width * 100, r.height / box.height * 100]);
+  } else {
+    if (!text.contains(range.startContainer) || !text.contains(range.endContainer)) return say('Select text inside the book');
+    const before = new Range(); before.selectNodeContents(text); before.setEnd(range.startContainer, range.startOffset);
+    hl = [before.toString().length, before.toString().length + range.toString().length];
+  }
+  change(cur.name, { add: { id: Date.now(), at, hl, label: cur.label, note: words.slice(0, 500) } });
+  sel.removeAllRanges(); paint(); say('Highlight saved');
+  if (!$('marks').hidden) marks();
+};
+
 // Swipe or tap the sides to turn pages; tap the middle to hide or show the bars
 let start = null, wheeled = 0;
 const down = p => start = { x: p.clientX, y: p.clientY };
 function up(p) {
-  if (!start || !cur?.step) return;
+  if (!start || !cur?.step || $('reader').classList.contains('hl')) return;
   const dx = p.clientX - start.x, dy = p.clientY - start.y; start = null;
   if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)) return cur.step(dx < 0 ? 1 : -1);
   if (Math.abs(dx) > 10 || Math.abs(dy) > 10) return;
@@ -363,13 +498,15 @@ function up(p) {
 }
 const stage = $('stage');
 stage.addEventListener('touchstart', e => e.touches.length === 1 ? down(e.touches[0]) : start = null, { passive: true });
-stage.addEventListener('touchend', e => { up(e.changedTouches[0]); if (e.cancelable) e.preventDefault(); });
+stage.addEventListener('touchend', e => { if ($('reader').classList.contains('hl')) return; up(e.changedTouches[0]); if (e.cancelable) e.preventDefault(); });
 stage.addEventListener('mousedown', down);
 stage.addEventListener('mouseup', up);
 stage.addEventListener('wheel', e => {
-  if (!cur?.step || stage.querySelector('.text') || e.ctrlKey || Date.now() - wheeled < 500) return;
+  if (!cur?.step || stage.querySelector('.text') || e.ctrlKey ) return;
   const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-  if (Math.abs(d) > 20) { wheeled = Date.now(); cur.step(d > 0 ? 1 : -1); }
+  if (Math.abs(d) < 20) return;
+  const fresh = Date.now() - wheeled > 150; wheeled = Date.now();
+  if (fresh) cur.step(d > 0 ? 1 : -1);
 }, { passive: true });
 $('add').onclick = () => {
   if (cur.at == null) return;
@@ -381,7 +518,7 @@ $('add').onclick = () => {
 };
 $('show').onclick = () => { $('marks').hidden = !$('marks').hidden; marks(); };
 $('back').onclick = () => {
-  clearTimeout(timer); cur.save?.(); cur.book?.destroy(); $('reader').classList.remove('full'); $('stage').onscroll = null; cur = null;
+  clearTimeout(timer); cur.save?.(); cur.book?.destroy(); $('reader').classList.remove('full'); highlightMode(false); $('stage').onscroll = null; cur = null;
   $('reader').hidden = true; $('marks').hidden = true; $('home').hidden = false; shelf();
 };
 document.addEventListener('keyup', keys);
@@ -392,7 +529,7 @@ $('connect').onclick = () => {
 };
 $('logout').onclick = async () => {
   if (get('pending', []).length && !confirm('Some bookmarks have not synced and will be lost. Disconnect anyway?')) return;
-  ['lib', 'books', 'data', 'pending'].forEach(k => localStorage.removeItem(k));
+  ['lib', 'books', 'data', 'pending', 'added'].forEach(k => localStorage.removeItem(k));
   await caches.delete('books'); await caches.delete('covers'); location.reload();
 };
 $('saveall').onclick = async () => {
