@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>My Library</title>
+<link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,700&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/epubjs@0.3.93/dist/epub.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.2.4/purify.min.js"></script>
+<style>
+:root{--bg:#e9eef0;--page:#fff;--ink:#14272e;--soft:#56707a;--ribbon:#c0264b;--wood:#7d9199;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#10191d;--page:#19262b;--ink:#e3ecee;--soft:#93aab2;--ribbon:#f0577a;--wood:#3d545d;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Literata,Georgia,serif}
+header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px 16px}
+h1{font-size:1.5rem;margin:0 auto 0 0}
+button,input,.btn{font:inherit;color:inherit;background:var(--page);border:1px solid var(--wood);border-radius:4px;padding:6px 12px}
+button,.btn{cursor:pointer}
+[hidden]{display:none!important}
+#setup{max-width:420px;margin:auto;padding:16px;display:grid;gap:10px}
+#shelf{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:32px 16px;padding:24px 16px}
+.book{position:relative;height:190px;text-align:left;color:#fff;border:0;border-radius:2px 8px 8px 2px;padding:14px 12px 14px 18px;box-shadow:inset 6px 0 #0004,0 8px 0 -2px var(--wood);overflow:hidden;overflow-wrap:anywhere;display:flex;flex-direction:column;justify-content:space-between}
+.book b{line-height:1.3;max-height:110px;overflow:hidden}
+.book.read::after{content:"";position:absolute;right:14px;top:0;width:16px;height:46px;background:var(--ribbon);clip-path:polygon(0 0,100% 0,100% 100%,50% 78%,0 100%)}
+#reader{position:fixed;inset:0;background:var(--bg);display:flex;flex-direction:column}
+#stage{flex:1;overflow:auto;position:relative;min-height:0}
+#stage canvas,#stage img{display:block;margin:auto;max-width:100%}
+.text{max-width:68ch;margin:auto;background:var(--page);padding:24px;overflow-wrap:anywhere}
+pre.text{white-space:pre-wrap;font:inherit}
+.text img{max-width:100%}
+#epub{height:100%;background:#fff}
+#marks{position:absolute;right:0;top:60px;bottom:0;width:min(320px,100%);background:var(--page);border-left:4px solid var(--ribbon);overflow:auto;padding:12px;z-index:2}
+#marks div{display:flex;gap:6px;margin-bottom:8px}
+#marks div button:first-child{flex:1;text-align:left}
+#status{position:fixed;left:50%;bottom:60px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:6px 14px;border-radius:4px;z-index:3}
+footer{display:flex;gap:8px;justify-content:center;align-items:center;padding:8px}
+</style>
+</head>
+<body>
+<div id="status" role="status" hidden></div>
+
+<section id="setup" hidden>
+  <h1>Connect your library</h1>
+  <input id="owner" placeholder="GitHub username" autocapitalize="off">
+  <input id="repo" placeholder="Private repository name, e.g. my-books" autocapitalize="off">
+  <input id="token" type="password" placeholder="Fine-grained access token">
+  <button id="connect">Connect library</button>
+  <p>The token stays in this browser. Only enter it on your own devices.</p>
+</section>
+
+<main id="home" hidden>
+  <header>
+    <h1>My Library</h1>
+    <input id="search" type="search" placeholder="Search titles">
+    <label class="btn">Add books<input id="upload" type="file" multiple accept=".pdf,.epub,.txt,.md,.cbz" hidden></label>
+    <button id="saveall">Save all for offline</button>
+    <button id="logout">Disconnect</button>
+  </header>
+  <div id="shelf"></div>
+</main>
+
+<section id="reader" hidden>
+  <header>
+    <button id="back">Library</button>
+    <b id="title" style="margin-right:auto"></b>
+    <button id="add">Add bookmark</button>
+    <button id="show">Bookmarks</button>
+  </header>
+  <div id="stage"></div>
+  <aside id="marks" hidden></aside>
+  <footer><button id="prev">Previous</button><span id="pos"></span><button id="next">Next</button></footer>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+const get = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const put = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+let saved = new Set();
+const key = name => new URL('offline/' + encodeURIComponent(name), location.href).href;
+async function fetchBook(b) {
+  const store = await caches.open('books');
+  const hit = await store.match(key(b.name));
+  if (hit) return hit.arrayBuffer();
+  const buf = await gh('/contents/' + enc(b.path), {}, true);
+  await store.put(key(b.name), new Response(buf)); saved.add(key(b.name));
+  return buf;
+}
+let cfg, books = [], data = {}, cur = null, queue = Promise.resolve(), timer;
+try { cfg = JSON.parse(localStorage.getItem('lib')); } catch {}
+
+function say(msg, ms = 3000) {
+  const s = $('status'); s.textContent = msg; s.hidden = false;
+  clearTimeout(s.t); if (ms) s.t = setTimeout(() => s.hidden = true, ms);
+}
+const enc = p => p.split('/').map(encodeURIComponent).join('/');
+async function gh(path, opts = {}, raw) {
+  const r = await fetch(`https://api.github.com/repos/${cfg.owner}/${cfg.repo}${path}`, {
+    cache: 'no-store', ...opts,
+    headers: { Authorization: `Bearer ${cfg.token}`, Accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json' }
+  });
+  if (!r.ok) { const e = new Error(`GitHub error ${r.status}. Check the repository name and token permissions.`); e.status = r.status; throw e; }
+  return raw ? r.arrayBuffer() : r.json();
+}
+async function readData() {
+  try {
+    const f = await gh('/contents/library.json');
+    const bytes = Uint8Array.from(atob(f.content.replace(/\n/g, '')), c => c.charCodeAt(0));
+    return { sha: f.sha, json: JSON.parse(new TextDecoder().decode(bytes)) };
+  } catch (e) { if (e.status === 404) return { json: {} }; throw e; }
+}
+// Changes are stored on the device first, then sent to GitHub when possible
+function apply(json, { name, last, add, del }) {
+  const d = json[name] ||= { marks: [] };
+  d.marks ||= [];
+  if (last !== undefined) d.last = last;
+  if (add && !d.marks.some(m => m.id === add.id)) d.marks.push(add);
+  if (del) d.marks = d.marks.filter(m => m.id !== del);
+}
+function change(name, op) {
+  op = { name, ...op }; apply(data, op);
+  put('pending', [...get('pending', []), op]); put('data', data);
+  sync();
+}
+function sync() {
+  queue = queue.then(async () => {
+    const ops = get('pending', []);
+    if (!cfg || !ops.length || !navigator.onLine) return;
+    const { sha, json } = await readData();
+    ops.forEach(op => apply(json, op));
+    const bytes = new TextEncoder().encode(JSON.stringify(json));
+    let bin = ''; bytes.forEach(b => bin += String.fromCharCode(b));
+    await gh('/contents/library.json', { method: 'PUT', body: JSON.stringify({ message: 'Update bookmarks', content: btoa(bin), sha }) });
+    put('pending', get('pending', []).slice(ops.length));
+  }).catch(() => say('Saved on this device. It will sync later.'));
+  return queue;
+}
+
+async function load() {
+  $('setup').hidden = !!cfg; $('home').hidden = !cfg || !!cur;
+  if (!cfg) return;
+  say('Loading your books', 0);
+  saved = new Set((await (await caches.open('books')).keys()).map(r => r.url));
+  try {
+    await gh(''); await sync();
+    data = (await readData()).json;
+    get('pending', []).forEach(op => apply(data, op));
+    const list = await gh('/contents/books').catch(e => { if (e.status === 404) return []; throw e; });
+    books = list.filter(f => /\.(pdf|epub|txt|md|cbz)$/i.test(f.name)).map(({ name, path }) => ({ name, path }));
+    put('books', books); put('data', data); $('status').hidden = true;
+  } catch (e) {
+    if (e.status === 401 || e.status === 404) { say(e.message, 8000); cfg = null; $('setup').hidden = false; $('home').hidden = true; return; }
+    books = get('books', []); data = get('data', {});
+    say('Offline. Showing what is on this device.');
+  }
+  shelf();
+}
+function shelf() {
+  const q = $('search').value.toLowerCase();
+  $('shelf').replaceChildren(...books.filter(b => b.name.toLowerCase().includes(q)).map(b => {
+    const el = document.createElement('button'), t = document.createElement('b'), k = document.createElement('small');
+    let h = 0; for (const c of b.name) h = (h * 31 + c.charCodeAt(0)) % 360;
+    el.className = 'book' + (data[b.name]?.last != null ? ' read' : '');
+    el.style.background = `hsl(${h} 45% 32%)`;
+    t.textContent = b.name.replace(/\.\w+$/, '');
+    k.textContent = b.name.split('.').pop().toUpperCase() + (saved.has(key(b.name)) ? ', saved offline' : '');
+    el.append(t, k); el.onclick = () => open(b); return el;
+  }));
+  if (!books.length) $('shelf').textContent = 'Your shelf is empty. Choose “Add books” to upload your first one.';
+}
+
+async function open(b) {
+  say('Opening book', 0);
+  try {
+    const buf = await fetchBook(b);
+    const ext = b.name.split('.').pop().toLowerCase(), stage = $('stage');
+    const last = data[b.name]?.last;
+    cur = { name: b.name, at: last, label: '' };
+    $('title').textContent = b.name.replace(/\.\w+$/, '');
+    $('reader').hidden = false; $('home').hidden = true;
+    stage.replaceChildren(); $('pos').textContent = '';
+    if (ext === 'pdf') {
+      pdfjsLib.GlobalWorkerOptions.workerSrc ||= URL.createObjectURL(await (await fetch(WORKER)).blob());
+      const doc = await pdfjsLib.getDocument({ data: buf, isEvalSupported: false }).promise;
+      let busy = false;
+      paged(doc.numPages, last, async n => {
+        if (busy) return false; busy = true;
+        const page = await doc.getPage(n), c = document.createElement('canvas');
+        const scale = Math.min(1.8, stage.clientWidth / page.getViewport({ scale: 1 }).width);
+        const vp = page.getViewport({ scale: scale * devicePixelRatio });
+        c.width = vp.width; c.height = vp.height; c.style.width = vp.width / devicePixelRatio + 'px';
+        await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+        stage.replaceChildren(c); busy = false;
+      });
+    } else if (ext === 'cbz') {
+      const zip = await JSZip.loadAsync(buf);
+      const pages = Object.keys(zip.files).filter(f => /\.(jpe?g|png|webp|gif)$/i.test(f))
+        .sort((a, z) => a.localeCompare(z, undefined, { numeric: true }));
+      paged(pages.length, last, async n => {
+        const img = new Image();
+        img.src = URL.createObjectURL(await zip.file(pages[n - 1]).async('blob'));
+        img.onload = () => URL.revokeObjectURL(img.src);
+        stage.replaceChildren(img);
+      });
+    } else if (ext === 'epub') {
+      const box = document.createElement('div'); box.id = 'epub'; stage.append(box);
+      cur.book = ePub(buf);
+      const view = cur.book.renderTo(box, { width: '100%', height: '100%' });
+      view.on('relocated', l => moved(l.start.cfi, `Section ${l.start.index + 1}, page ${l.start.displayed.page}`));
+      view.on('keyup', keys);
+      cur.go = at => view.display(at);
+      cur.step = d => d > 0 ? view.next() : view.prev();
+      await view.display(last || undefined);
+    } else {
+      const text = new TextDecoder().decode(buf);
+      const el = document.createElement(ext === 'md' ? 'article' : 'pre'); el.className = 'text';
+      if (ext === 'md') el.innerHTML = DOMPurify.sanitize(marked.parse(text)); else el.textContent = text;
+      stage.append(el);
+      const max = () => Math.max(1, stage.scrollHeight - stage.clientHeight);
+      cur.go = at => stage.scrollTop = at * max();
+      cur.step = d => stage.scrollBy(0, d * stage.clientHeight * .9);
+      stage.onscroll = () => { const f = stage.scrollTop / max(); moved(f, Math.round(f * 100) + '%'); };
+      cur.go(last || 0); stage.onscroll();
+    }
+    $('status').hidden = true;
+  } catch (e) { say('Could not open this book. ' + e.message, 8000); }
+}
+function paged(total, start, draw) {
+  let n = Math.min(start || 1, total);
+  cur.go = async p => {
+    p = Math.max(1, Math.min(total, p));
+    if (await draw(p) === false) return;
+    n = p; $('stage').scrollTop = 0; moved(n, `Page ${n} of ${total}`);
+  };
+  cur.step = d => cur.go(n + d);
+  cur.go(n);
+}
+function moved(at, label) {
+  if (!cur) return;
+  const name = cur.name, changed = cur.at !== at;
+  cur.at = at; cur.label = label; $('pos').textContent = label;
+  if (!changed) return;
+  clearTimeout(timer);
+  cur.save = () => { change(name, { last: at }); if (cur) cur.save = null; };
+  timer = setTimeout(cur.save, 5000);
+}
+function marks() {
+  const list = data[cur.name]?.marks || [];
+  $('marks').replaceChildren(...list.map(m => {
+    const row = document.createElement('div'), go = document.createElement('button'), del = document.createElement('button');
+    go.textContent = `${m.note} (${m.label})`; del.textContent = 'Delete';
+    go.onclick = () => { cur.go(m.at); $('marks').hidden = true; };
+    del.onclick = () => { change(cur.name, { del: m.id }); marks(); };
+    row.append(go, del); return row;
+  }));
+  if (!list.length) $('marks').textContent = 'No bookmarks yet. Choose “Add bookmark” to save this spot.';
+}
+function keys(e) {
+  if (!cur?.step) return;
+  if (e.key === 'ArrowRight') cur.step(1);
+  if (e.key === 'ArrowLeft') cur.step(-1);
+}
+
+$('add').onclick = () => {
+  if (cur.at == null) return;
+  const at = cur.at, label = cur.label, note = prompt('Note for this bookmark', label);
+  if (note === null) return;
+  const m = { id: Date.now(), at, label, note: note || label };
+  change(cur.name, { add: m });
+  say('Bookmark added'); if (!$('marks').hidden) marks();
+};
+$('show').onclick = () => { $('marks').hidden = !$('marks').hidden; marks(); };
+$('back').onclick = () => {
+  clearTimeout(timer); cur.save?.(); cur.book?.destroy(); $('stage').onscroll = null; cur = null;
+  $('reader').hidden = true; $('marks').hidden = true; $('home').hidden = false; shelf();
+};
+$('prev').onclick = () => cur.step(-1);
+$('next').onclick = () => cur.step(1);
+document.addEventListener('keyup', keys);
+$('search').oninput = shelf;
+$('connect').onclick = () => {
+  cfg = { owner: $('owner').value.trim(), repo: $('repo').value.trim(), token: $('token').value.trim() };
+  localStorage.setItem('lib', JSON.stringify(cfg)); load();
+};
+$('logout').onclick = async () => {
+  if (get('pending', []).length && !confirm('Some bookmarks have not synced and will be lost. Disconnect anyway?')) return;
+  ['lib', 'books', 'data', 'pending'].forEach(k => localStorage.removeItem(k));
+  await caches.delete('books'); location.reload();
+};
+$('saveall').onclick = async () => {
+  let failed = 0;
+  for (const [i, b] of books.entries()) {
+    say(`Saving book ${i + 1} of ${books.length}`, 0);
+    try { await fetchBook(b); } catch { failed++; }
+  }
+  say(failed ? `${failed} books were not saved. Check your connection and storage space.` : 'All books are saved on this device.', 6000);
+  shelf();
+};
+addEventListener('online', load);
+document.addEventListener('visibilitychange', () => { if (document.hidden) cur?.save?.(); });
+$('upload').onchange = async e => {
+  for (const f of e.target.files) {
+    if (f.size > 50e6) { alert(`${f.name} is over 50 MB, so it was skipped.`); continue; }
+    say('Uploading ' + f.name, 0);
+    try {
+      const content = await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.onerror = no; r.readAsDataURL(f); });
+      await gh('/contents/books/' + encodeURIComponent(f.name), { method: 'PUT', body: JSON.stringify({ message: 'Add ' + f.name, content }) });
+    } catch (err) { alert(err.status === 422 ? `${f.name} is already in your library.` : `${f.name} was not uploaded. ${err.message}`); }
+  }
+  e.target.value = ''; load();
+};
+load();
+</script>
+</body>
+</html>
